@@ -842,6 +842,213 @@ def test_edit_completed_campaign_email_and_add_attachment_before_restart(client:
     assert running_patch.status_code == 400
 
 
+def test_delete_group_also_deletes_group_emails_from_all_contacts(client: TestClient):
+    headers = _register_and_auth(client, email="groupdel@example.com")
+
+    grp_a = client.post(
+        "/contacts/groups", json={"name": "Group To Delete"}, headers=headers
+    ).json()["id"]
+    grp_b = client.post(
+        "/contacts/groups", json={"name": "Group To Keep"}, headers=headers
+    ).json()["id"]
+
+    client.post(
+        "/contacts",
+        json={"name": "A1", "email": "a1@company.com", "group_ids": [grp_a]},
+        headers=headers,
+    )
+    client.post(
+        "/contacts",
+        json={"name": "A2", "email": "a2@company.com", "group_ids": [grp_a]},
+        headers=headers,
+    )
+    client.post(
+        "/contacts",
+        json={"name": "Keep", "email": "keep@company.com", "group_ids": [grp_b]},
+        headers=headers,
+    )
+
+    assert len(client.get("/contacts", headers=headers).json()) == 3
+
+    del_resp = client.delete(f"/contacts/groups/{grp_a}", headers=headers)
+    assert del_resp.status_code == 204, del_resp.text
+
+    remaining = client.get("/contacts", headers=headers).json()
+    remaining_emails = {c["email"] for c in remaining}
+    assert remaining_emails == {"keep@company.com"}
+
+
+def test_edit_campaign_sending_date_and_group_and_clear(client: TestClient):
+    from datetime import datetime, timedelta, timezone
+
+    headers = _register_and_auth(client, email="editdate@example.com")
+    grp1 = client.post("/contacts/groups", json={"name": "Batch 1"}, headers=headers).json()["id"]
+    grp2 = client.post("/contacts/groups", json={"name": "Batch 2"}, headers=headers).json()["id"]
+    client.post(
+        "/contacts",
+        json={"name": "C1", "email": "c1@company.com", "group_ids": [grp1]},
+        headers=headers,
+    )
+    client.post(
+        "/contacts",
+        json={"name": "C2", "email": "c2@company.com", "group_ids": [grp2]},
+        headers=headers,
+    )
+
+    future_dt = (datetime.now(timezone.utc) + timedelta(days=2)).isoformat()
+    camp_id = client.post(
+        "/campaigns",
+        headers=headers,
+        json={
+            "name": "Date & Group Campaign",
+            "group_id": grp1,
+            "subject": "Hi",
+            "body_html": "<p>Hi</p>",
+            "scheduled_start_at": future_dt,
+            "min_delay_seconds": 1,
+            "max_delay_seconds": 2,
+        },
+    ).json()["id"]
+
+    # Switch group to grp2 and update scheduled_start_at to a new future date
+    new_dt = (datetime.now(timezone.utc) + timedelta(days=5)).isoformat()
+    upd = client.patch(
+        f"/campaigns/{camp_id}",
+        headers=headers,
+        json={"group_id": grp2, "scheduled_start_at": new_dt},
+    )
+    assert upd.status_code == 200, upd.text
+    assert upd.json()["group_id"] == grp2
+    assert upd.json()["group_name"] == "Batch 2"
+    assert upd.json()["scheduled_start_at"] is not None
+
+    # Clear both group_id (All Contacts) and scheduled_start_at (Send immediately)
+    cleared = client.patch(
+        f"/campaigns/{camp_id}",
+        headers=headers,
+        json={"group_id": None, "scheduled_start_at": None},
+    )
+    assert cleared.status_code == 200, cleared.text
+    assert cleared.json()["group_id"] is None
+    assert cleared.json()["group_name"] is None
+    assert cleared.json()["scheduled_start_at"] is None
+
+
+def test_pause_update_and_resume_preserves_future_schedule(client: TestClient, monkeypatch):
+    from datetime import datetime, timedelta, timezone
+    from app.services import scheduler_service
+
+    monkeypatch.setattr(scheduler_service, "_enqueue_scheduled_emails", lambda db, rows: None)
+
+    headers = _register_and_auth(client, email="syncfuture@example.com")
+    client.post(
+        "/contacts",
+        json={"name": "Future", "email": "future@company.com", "consent_status": True},
+        headers=headers,
+    )
+
+    future_dt = datetime.now(timezone.utc) + timedelta(days=10)
+    camp_id = client.post(
+        "/campaigns",
+        headers=headers,
+        json={
+            "name": "Future Campaign",
+            "subject": "Old Template Subject",
+            "body_html": "<p>Old Template Body</p>",
+            "scheduled_start_at": future_dt.isoformat(),
+            "min_delay_seconds": 5,
+            "max_delay_seconds": 10,
+        },
+    ).json()["id"]
+
+    start_resp = client.post(f"/campaigns/{camp_id}/start", headers=headers)
+    assert start_resp.status_code == 200
+    assert start_resp.json()["status"] == "running"
+    assert start_resp.json()["stats"]["pending"] == 1
+
+    # Pause, update content (like template sync), and resume
+    assert client.post(f"/campaigns/{camp_id}/pause", headers=headers).status_code == 200
+    patch_resp = client.patch(
+        f"/campaigns/{camp_id}",
+        headers=headers,
+        json={"subject": "New Template Subject", "body_html": "<p>New Template Body</p>"},
+    )
+    assert patch_resp.status_code == 200
+    assert patch_resp.json()["subject"] == "New Template Subject"
+
+    resume_resp = client.post(f"/campaigns/{camp_id}/resume", headers=headers)
+    assert resume_resp.status_code == 200
+    logs = client.get(f"/campaigns/{camp_id}/logs", headers=headers).json()
+    assert len(logs) == 1
+    scheduled_at = datetime.fromisoformat(logs[0]["scheduled_at"].replace("Z", "+00:00"))
+    if scheduled_at.tzinfo is None:
+        scheduled_at = scheduled_at.replace(tzinfo=timezone.utc)
+    assert scheduled_at >= future_dt - timedelta(seconds=2)
+
+
+def test_reusable_template_attachment_cloned_across_campaigns_and_survives_delete(
+    client: TestClient,
+):
+    headers = _register_and_auth(client, email="tplattach@example.com")
+
+    upload_resp = client.post(
+        "/campaigns/attachments",
+        headers=headers,
+        files={"files": ("portfolio.pdf", b"%PDF-1.4 template file", "application/pdf")},
+    )
+    assert upload_resp.status_code == 201, upload_resp.text
+    att_id = upload_resp.json()[0]["id"]
+
+    c1 = client.post(
+        "/campaigns",
+        headers=headers,
+        json={
+            "name": "Camp 1",
+            "subject": "S1",
+            "body_html": "<p>B1</p>",
+            "attachment_ids": [att_id],
+        },
+    ).json()
+    c2 = client.post(
+        "/campaigns",
+        headers=headers,
+        json={
+            "name": "Camp 2",
+            "subject": "S2",
+            "body_html": "<p>B2</p>",
+            "attachment_ids": [att_id],
+        },
+    ).json()
+
+    assert len(c1["attachments"]) == 1
+    assert len(c2["attachments"]) == 1
+    assert c1["attachments"][0]["id"] != c2["attachments"][0]["id"]
+
+    # Deleting Camp 1 must leave Camp 2's attachment and the template source intact
+    assert client.delete(f"/campaigns/{c1['id']}", headers=headers).status_code == 204
+    c2_after = client.get(f"/campaigns/{c2['id']}", headers=headers).json()
+    assert len(c2_after["attachments"]) == 1
+    assert c2_after["attachments"][0]["filename"] == "portfolio.pdf"
+
+    # Re-attaching the same template attachment id to Camp 3 must still work
+    c3 = client.post(
+        "/campaigns",
+        headers=headers,
+        json={
+            "name": "Camp 3",
+            "subject": "S3",
+            "body_html": "<p>B3</p>",
+            "attachment_ids": [att_id],
+        },
+    )
+    assert c3.status_code == 201, c3.text
+    assert c3.json()["attachments"][0]["filename"] == "portfolio.pdf"
+
+
+
+
+
+
 
 
 

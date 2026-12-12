@@ -304,8 +304,16 @@ def resume_campaign(db: Session, campaign: Campaign) -> Campaign:
         db.refresh(campaign)
         return campaign
 
-    # Preserve each email's saved random delay interval while shifting from resume time.
-    anchor = datetime.now(timezone.utc)
+    # Preserve each email's saved random delay interval while shifting from resume time
+    # (or keeping the future scheduled_start_at if the campaign hasn't reached its start date).
+    now = datetime.now(timezone.utc)
+    anchor = now
+    if campaign.scheduled_start_at is not None:
+        target = campaign.scheduled_start_at
+        if target.tzinfo is None:
+            target = target.replace(tzinfo=timezone.utc)
+        if target > now:
+            anchor = target
     cumulative = 0
     for row in pending_rows:
         cumulative += max(0, row.delay_seconds)

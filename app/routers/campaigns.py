@@ -127,8 +127,33 @@ def _attach_files_to_campaign(
             status_code=status.HTTP_404_NOT_FOUND,
             detail="One or more uploaded attachments were not found",
         )
+
+    existing_for_campaign = (
+        db.execute(
+            select(CampaignAttachment).where(
+                CampaignAttachment.campaign_id == campaign_id
+            )
+        )
+        .scalars()
+        .all()
+    )
+    existing_paths = {a.storage_path for a in existing_for_campaign}
+
     for att in rows:
-        att.campaign_id = campaign_id
+        if att.campaign_id == campaign_id or att.storage_path in existing_paths:
+            continue
+        # Clone source attachment so reusable template attachments & other campaigns
+        # stay intact even if one campaign is later edited or deleted.
+        cloned = CampaignAttachment(
+            user_id=user_id,
+            campaign_id=campaign_id,
+            filename=att.filename,
+            content_type=att.content_type,
+            file_size=att.file_size,
+            storage_path=att.storage_path,
+        )
+        db.add(cloned)
+        existing_paths.add(att.storage_path)
 
 
 @router.post("/attachments", response_model=list[AttachmentRead], status_code=status.HTTP_201_CREATED)
@@ -193,8 +218,14 @@ def delete_attachment(
             status_code=status.HTTP_404_NOT_FOUND,
             detail="Attachment not found",
         )
+    other_refs = db.execute(
+        select(func.count(CampaignAttachment.id)).where(
+            CampaignAttachment.storage_path == record.storage_path,
+            CampaignAttachment.id != record.id,
+        )
+    ).scalar_one()
     file_path = Path(record.storage_path)
-    if file_path.is_file():
+    if other_refs == 0 and file_path.is_file():
         file_path.unlink(missing_ok=True)
     db.delete(record)
     db.commit()
@@ -307,22 +338,28 @@ def update_campaign(
             detail="Pause a running campaign before editing its email or attachments",
         )
 
-    if payload.group_id is not None:
-        group = db.get(ContactGroup, payload.group_id)
-        if group is None or group.user_id != current_user.id:
-            raise HTTPException(
-                status_code=status.HTTP_404_NOT_FOUND,
-                detail="Selected contact group not found",
-            )
-        campaign.group_id = payload.group_id
-    if payload.sender_profile_id is not None:
-        sender_profile = db.get(SenderProfile, payload.sender_profile_id)
-        if sender_profile is None or sender_profile.user_id != current_user.id:
-            raise HTTPException(
-                status_code=status.HTTP_404_NOT_FOUND,
-                detail="Selected sender profile not found",
-            )
-        campaign.sender_profile_id = sender_profile.id
+    if "group_id" in payload.model_fields_set:
+        if payload.group_id is None:
+            campaign.group_id = None
+        else:
+            group = db.get(ContactGroup, payload.group_id)
+            if group is None or group.user_id != current_user.id:
+                raise HTTPException(
+                    status_code=status.HTTP_404_NOT_FOUND,
+                    detail="Selected contact group not found",
+                )
+            campaign.group_id = payload.group_id
+    if "sender_profile_id" in payload.model_fields_set:
+        if payload.sender_profile_id is None:
+            campaign.sender_profile_id = None
+        else:
+            sender_profile = db.get(SenderProfile, payload.sender_profile_id)
+            if sender_profile is None or sender_profile.user_id != current_user.id:
+                raise HTTPException(
+                    status_code=status.HTTP_404_NOT_FOUND,
+                    detail="Selected sender profile not found",
+                )
+            campaign.sender_profile_id = sender_profile.id
     if payload.name is not None:
         campaign.name = payload.name.strip()
     if payload.sender_email is not None:
@@ -337,12 +374,35 @@ def update_campaign(
         campaign.min_delay_seconds = payload.min_delay_seconds
     if payload.max_delay_seconds is not None:
         campaign.max_delay_seconds = payload.max_delay_seconds
-    if payload.scheduled_start_at is not None:
+    if "scheduled_start_at" in payload.model_fields_set:
         campaign.scheduled_start_at = payload.scheduled_start_at
     if payload.attachment_ids is not None:
+        requested_paths: set[str] = set()
+        if payload.attachment_ids:
+            requested_rows = (
+                db.execute(
+                    select(CampaignAttachment).where(
+                        CampaignAttachment.user_id == current_user.id,
+                        CampaignAttachment.id.in_(payload.attachment_ids),
+                    )
+                )
+                .scalars()
+                .all()
+            )
+            if len(requested_rows) != len(set(payload.attachment_ids)):
+                raise HTTPException(
+                    status_code=status.HTTP_404_NOT_FOUND,
+                    detail="One or more uploaded attachments were not found",
+                )
+            requested_paths = {r.storage_path for r in requested_rows}
+
         for existing_att in list(campaign.attachments):
-            if existing_att.id not in payload.attachment_ids:
-                existing_att.campaign_id = None
+            if (
+                existing_att.id not in payload.attachment_ids
+                and existing_att.storage_path not in requested_paths
+            ):
+                db.delete(existing_att)
+        db.flush()
         _attach_files_to_campaign(db, current_user.id, campaign.id, payload.attachment_ids)
 
     if campaign.max_delay_seconds < campaign.min_delay_seconds:

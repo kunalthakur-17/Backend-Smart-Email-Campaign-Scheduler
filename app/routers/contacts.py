@@ -131,13 +131,36 @@ def create_group(
 @router.delete("/groups/{group_id}", status_code=status.HTTP_204_NO_CONTENT)
 def delete_group(
     group_id: int,
+    delete_contacts: bool = Query(default=True),
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ) -> None:
-    group = db.get(ContactGroup, group_id)
-    if group is None or group.user_id != current_user.id:
+    group = db.execute(
+        select(ContactGroup)
+        .options(selectinload(ContactGroup.contacts))
+        .where(ContactGroup.id == group_id, ContactGroup.user_id == current_user.id)
+    ).scalar_one_or_none()
+    if group is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Group not found")
+
+    contact_ids = [c.id for c in group.contacts] if delete_contacts else []
     db.delete(group)
+    db.flush()
+
+    if contact_ids:
+        contacts_to_delete = (
+            db.execute(
+                select(Contact).where(
+                    Contact.user_id == current_user.id,
+                    Contact.id.in_(contact_ids),
+                )
+            )
+            .scalars()
+            .all()
+        )
+        for contact in contacts_to_delete:
+            db.delete(contact)
+
     db.commit()
 
 
